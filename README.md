@@ -1,23 +1,77 @@
 # Bunbunmaru
 
-Bunbunmaru checks GitHub releases from a Nintendo 3DS game. It compares SHA-256 hashes and downloads only changed files. Each port lists its replaceable UI files in `updates.json`. The original game archives, audio, saved games, settings and replays stay outside that list.
+Bunbunmaru is an in-game update library for Touhou ports on Nintendo 3DS.
+It checks GitHub for the latest stable release and downloads only the files
+that have changed. It supports both 3DSX and CIA installations.
 
-## Integrate a port
+Players can check for updates from the Options menu and resume interrupted
+downloads. Bunbunmaru verifies each download against its SHA-256 checksum
+before installation.
 
-Add Bunbunmaru as a submodule and link the `bunbunmaru` CMake target. Install Pillow and certifi for the build interpreter. CMake fetches a pinned Mbed TLS archive. For offline builds, set `BUNBUNMARU_TLS_ARCHIVE` to the verified local tarball.
+## Setup
 
-Call `Initialize(argv[0])` after entering the port's SD directory and before opening assets. Call `Check()` from Options, route input to `Input()` while `Active()`, and call `Draw()` on the lower screen. Check `ExitRequested()` in the main loop and call `Shutdown()` before releasing citro2d. Use `DrawLabel` and `DrawVersion` for the menu entry and title version. Set `BUNBUNMARU_EMBEDDED` for integrated test builds to prevent updates.
+Bunbunmaru uses devkitARM, citro2d, citro3d and zlib. You'll need CMake 3.20
+or later and Python 3 with Pillow and certifi. CMake downloads Mbed TLS
+during configuration.
 
-## Package an update
+Add the submodule from your port's root directory.
 
-Run `python package.py updates.json build assets output` with an empty output directory. The port configuration supplies the release number, repository, compatible asset format, CIA title ID or zero, and UI paths. Publish the output together under the matching `vX.Y.Z` tag. Only public 3DSX packages without RomFS are accepted. A port with a title ID also needs its CIA. Keep the asset list compatible with existing clients.
+```sh
+git submodule add https://github.com/ItsPoofy/Bunbunmaru.git external/Bunbunmaru
+```
 
-The client requests `bunbunmaru.txt` from the latest stable release over verified HTTPS. Each file is retrieved from the pinned release tag. A changed asset format requires the port's converter. Interrupted transfers resume on retry. Verified files are staged on SD, and a recovery journal protects the old files through installation. CIA installation uses the system Application Manager and checks the title ID. On Rosalina, restart uses the [Homebrew Launcher protocol](https://github.com/devkitPro/3ds-hbmenu/blob/master/source/loaders/rosalina.c).
+Create `updates.json` alongside the top-level `CMakeLists.txt`. See
+[TH06's configuration](https://github.com/ItsPoofy/th06-3ds/blob/main/updates.json)
+for an example. Set `title` to `"0"` for a 3DSX-only port. List UI files
+relative to the assets directory.
 
-## Tests
+Add the following lines after defining your game target in `CMakeLists.txt`.
+Replace `th06` with your target name.
 
-Compile `test_update.cpp` and `transaction.cpp` together with a host build of Mbed TLS 3.6 and link mbedcrypto. Pass the package directory, previous 3DSX, source assets directory and a new scratch directory. The test applies real files with a local download adapter and checks recovery, path rejection, preserved data and a second update check.
+```cmake
+add_subdirectory(external/Bunbunmaru)
+target_link_libraries(th06 PRIVATE bunbunmaru)
+```
 
-## Dependencies
+For builds with embedded assets, set `BUNBUNMARU_EMBEDDED` to `ON` before
+adding the subdirectory.
 
-Mbed TLS is available under Apache-2.0 or GPL-2.0-or-later. The build uses Mozilla trust anchors distributed by certifi under MPL-2.0. Menu artwork uses the TH06 label renderer. The updater code is MIT licensed.
+## Integration
+
+Include `<bunbunmaru.hpp>` and call `Bunbunmaru::Initialize(argv[0])` from
+the game's SD directory before loading assets.
+
+Call `Bunbunmaru::Check()` when the player selects the update option.
+While `Bunbunmaru::Active()` returns true, route input to `Bunbunmaru::Input()`
+and call `Bunbunmaru::Draw()` on the lower screen.
+
+Exit the main loop when `Bunbunmaru::ExitRequested()` returns true.
+Call `Bunbunmaru::Shutdown()` before shutting down citro2d.
+
+See how TH06 integrates the updater into its
+[main loop](https://github.com/ItsPoofy/th06-3ds/blob/main/src/platform/3ds/system/Runtime.cpp)
+and [Options menu](https://github.com/ItsPoofy/th06-3ds/blob/main/src/platform/3ds/menu/OptionsMenu.cpp).
+
+## Packaging updates
+
+Set the release version in `updates.json` before building. Keep the UI paths
+compatible with earlier releases. Each installed copy accepts only the paths
+listed when it was built. Changing the asset format requires players to run
+the converter again.
+
+Put the public 3DSX build without RomFS in `build/`. Include the CIA if
+you set a title ID. With the converted files in `assets/`, run the packaging
+script from the port root.
+
+```sh
+python external/Bunbunmaru/package.py updates.json build assets output
+```
+
+Use a new or empty directory for `output`. Upload its contents to a stable
+GitHub release tagged with the version from `updates.json`, such as `v1.2.0`.
+
+## License and credits
+
+Bunbunmaru uses the [MIT license](LICENSE). Mbed TLS is available under
+Apache-2.0 or GPL-2.0-or-later. The build uses Mozilla trust anchors
+distributed by certifi under MPL-2.0.
