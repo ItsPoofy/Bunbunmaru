@@ -41,6 +41,11 @@ adding the subdirectory.
 Include `<bunbunmaru.hpp>` and call `Bunbunmaru::Initialize(argv[0])` from
 the game's SD directory before loading assets.
 
+To use the game's own lettering, pass a `Bunbunmaru::MenuRenderer` as the
+second argument to `Initialize`. Set `updateLabel` for the Options entry and
+`version` for the title screen. `DrawLabel` and `DrawVersion` use the built-in
+artwork for any callback you leave unset.
+
 Call `Bunbunmaru::Check()` when the player selects the update option.
 While `Bunbunmaru::Active()` returns true, route input to `Bunbunmaru::Input()`
 and call `Bunbunmaru::Draw()` on the lower screen.

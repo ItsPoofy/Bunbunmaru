@@ -26,6 +26,7 @@ const char *message;
 bool exiting, standardPath;
 C3D_Tex atlas{};
 C2D_TextBuf textBuffer;
+MenuRenderer menu;
 
 void Notify(const char *text)
 {
@@ -113,8 +114,9 @@ void Line(const char *text, int y, float size, u32 color)
 }
 }
 
-bool Initialize(const char *launchPath)
+bool Initialize(const char *launchPath, MenuRenderer renderer)
 {
+    menu = renderer;
     u64 running = 0;
     cia = game->title && R_SUCCEEDED(APT_GetProgramID(&running)) && running == game->title;
     executable = string(game->id) + ".3dsx";
@@ -252,6 +254,8 @@ void Input()
 
 void DrawLabel(float x, float y, bool selected, unsigned opacity)
 {
+    if (menu.updateLabel)
+        return menu.updateLabel(x, y, selected, opacity);
     Sprite(0, 0, 224, 36, x - 5, y - 5, C2D_Color32(255, 255, selected ? 128 : 255, opacity));
 }
 
@@ -260,6 +264,8 @@ void DrawVersion(float slide, unsigned opacity)
     string version = game->version;
     if (version.ends_with(".0"))
         version.resize(version.size() - 2);
+    if (menu.version)
+        return menu.version(version.c_str(), slide, opacity);
     const auto color = C2D_Color32(255, 255, 255, opacity);
     float x = 310 + slide;
     for (auto it = version.rbegin(); it != version.rend(); ++it)

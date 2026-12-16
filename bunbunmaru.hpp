@@ -15,7 +15,13 @@ struct Game
     unsigned count;
 };
 
-bool Initialize(const char *launchPath);
+struct MenuRenderer
+{
+    void (*updateLabel)(float x, float y, bool selected, unsigned opacity) = nullptr;
+    void (*version)(const char *number, float slide, unsigned opacity) = nullptr;
+};
+
+bool Initialize(const char *launchPath, MenuRenderer renderer = {});
 void DrawLabel(float x, float y, bool selected, unsigned opacity);
 void DrawVersion(float slide, unsigned opacity);
 void Check();
