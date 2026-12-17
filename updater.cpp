@@ -1,7 +1,7 @@
 #include "internal.hpp"
 #include "game.hpp"
 #include <3ds.h>
-#include <citro2d.h>
+#include <vector>
 #include <zlib.h>
 #include <algorithm>
 #include <cstdio>
@@ -25,7 +25,8 @@ Release release;
 const char *message;
 bool exiting, standardPath;
 C3D_Tex atlas{};
-C2D_TextBuf textBuffer;
+// The system font owns the sheet data. Only the texture descriptors live here.
+std::vector<C3D_Tex> sheets;
 MenuRenderer menu;
 
 void Notify(const char *text)
@@ -98,24 +99,68 @@ void Sprite(int u, int v, int w, int h, float x, float y, u32 color)
     }
     Tex3DS_SubTexture region{u16(w), u16(h), u / 256.f, 1 - v / 128.f,
                              (u + w) / 256.f, 1 - (v + h) / 128.f};
-    C2D_ImageTint tint;
-    C2D_PlainImageTint(&tint, color, 1);
-    C2D_DrawImageAt({&atlas, &region}, x, y, 0, &tint);
+    menu.image(&atlas, &region, x, y, color, 1, 1);
+}
+
+constexpr u32 Color(u8 red, u8 green, u8 blue, u8 alpha)
+{
+    return red | (u32(green) << 8) | (u32(blue) << 16) | (u32(alpha) << 24);
 }
 
 void Line(const char *text, int y, float size, u32 color)
 {
-    C2D_Text line;
-    C2D_TextParse(&line, textBuffer, text);
-    float width;
-    C2D_TextGetDimensions(&line, size, size, &width, nullptr);
-    C2D_DrawText(&line, C2D_WithColor | C2D_AlignCenter, 160, y, 0,
-                 width > 284 ? size * 284 / width : size, size, color);
+    auto *font = fontGetSystemFont();
+    if (!font)
+        return;
+    const auto *info = fontGetGlyphInfo(font);
+    if (sheets.empty())
+    {
+        sheets.resize(info->nSheets);
+        for (unsigned i = 0; i < sheets.size(); ++i)
+        {
+            auto &sheet = sheets[i];
+            sheet.data = fontGetGlyphSheetTex(font, i);
+            sheet.fmt = GPU_TEXCOLOR(info->sheetFmt);
+            sheet.size = info->sheetSize;
+            sheet.width = info->sheetWidth;
+            sheet.height = info->sheetHeight;
+            C3D_TexSetFilter(&sheet, GPU_LINEAR, GPU_LINEAR);
+            C3D_TexSetWrap(&sheet, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
+        }
+    }
+
+    // All updater messages use ASCII. Fit each line to the 284-pixel panel.
+    float width = 0;
+    for (const char *p = text; *p; ++p)
+    {
+        const int glyph = fontGlyphIndexFromCodePoint(font, u8(*p));
+        width += fontGetCharWidthInfo(font, glyph)->charWidth;
+    }
+    if (width <= 0)
+        return;
+    const float scale = std::min(size, 284.f / width);
+    float x = 160 - width * scale * .5f;
+    for (const char *p = text; *p; ++p)
+    {
+        const int glyph = fontGlyphIndexFromCodePoint(font, u8(*p));
+        fontGlyphPos_s pos;
+        fontCalcGlyphPos(&pos, font, glyph, GLYPH_POS_CALC_VTXCOORD, 1, 1);
+        const auto &uv = pos.texcoord;
+        const auto &v = pos.vtxcoord;
+        if (pos.width > 0 && unsigned(pos.sheetIndex) < sheets.size())
+        {
+            Tex3DS_SubTexture region{u16(pos.width), u16(v.bottom - v.top), uv.left, uv.top, uv.right, uv.bottom};
+            menu.image(&sheets[pos.sheetIndex], &region, x + v.left * scale, y + v.top * size, color, scale, size);
+        }
+        x += pos.xAdvance * scale;
+    }
 }
 }
 
 bool Initialize(const char *launchPath, MenuRenderer renderer)
 {
+    if (!renderer.image || !renderer.fill)
+        return false;
     menu = renderer;
     u64 running = 0;
     cia = game->title && R_SUCCEEDED(APT_GetProgramID(&running)) && running == game->title;
@@ -256,7 +301,7 @@ void DrawLabel(float x, float y, bool selected, unsigned opacity)
 {
     if (menu.updateLabel)
         return menu.updateLabel(x, y, selected, opacity);
-    Sprite(0, 0, 224, 36, x - 5, y - 5, C2D_Color32(255, 255, selected ? 128 : 255, opacity));
+    Sprite(0, 0, 224, 36, x - 5, y - 5, Color(255, 255, selected ? 128 : 255, opacity));
 }
 
 void DrawVersion(float slide, unsigned opacity)
@@ -266,7 +311,7 @@ void DrawVersion(float slide, unsigned opacity)
         version.resize(version.size() - 2);
     if (menu.version)
         return menu.version(version.c_str(), slide, opacity);
-    const auto color = C2D_Color32(255, 255, 255, opacity);
+    const auto color = Color(255, 255, 255, opacity);
     float x = 310 + slide;
     for (auto it = version.rbegin(); it != version.rend(); ++it)
     {
@@ -283,13 +328,8 @@ void Draw()
     const State current = state;
     if (current == State::Closed)
         return;
-    if (!textBuffer)
-        textBuffer = C2D_TextBufNew(256);
-    if (!textBuffer)
-        return;
-    C2D_TextBufClear(textBuffer);
-    const u32 white = 0xffffffff, gold = C2D_Color32(255, 230, 158, 255);
-    C2D_DrawRectSolid(0, 0, 0, 320, 240, C2D_Color32(10, 6, 27, 232));
+    const u32 white = 0xffffffff, gold = Color(255, 230, 158, 255);
+    menu.fill(0, 0, 320, 240, Color(10, 6, 27, 232));
     Line("Bunbunmaru", 26, .82f, gold);
     Line((string("Installed   v") + game->version).c_str(), 61, .48f, white);
     const char *action = "A   Close";
@@ -304,8 +344,8 @@ void Draw()
         else
         {
             const float fraction = std::min(1.f, float(downloaded.load()) / release.bytes);
-            C2D_DrawRectSolid(40, 145, 0, 240, 4, 0xff55414d);
-            C2D_DrawRectSolid(40, 145, 0, 240 * fraction, 4, gold);
+            menu.fill(40, 145, 240, 4, 0xff55414d);
+            menu.fill(40, 145, 240 * fraction, 4, gold);
             action = fraction < 1 ? "B   Cancel" : "Installing. Keep power on";
         }
     }
@@ -328,9 +368,7 @@ void Shutdown()
 {
     cancelled = true;
     Join();
-    if (textBuffer)
-        C2D_TextBufDelete(textBuffer);
-    textBuffer = nullptr;
+    sheets.clear();
     if (atlas.data)
         C3D_TexDelete(&atlas);
     atlas = {};

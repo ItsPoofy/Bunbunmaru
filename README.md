@@ -10,7 +10,7 @@ before installation.
 
 ## Setup
 
-Bunbunmaru uses devkitARM, citro2d, citro3d and zlib. You'll need CMake 3.20
+Bunbunmaru uses devkitARM, citro3d and zlib. You'll need CMake 3.20
 or later and Python 3 with Pillow and certifi. CMake downloads Mbed TLS
 during configuration.
 
@@ -38,20 +38,27 @@ adding the subdirectory.
 
 ## Integration
 
-Include `<bunbunmaru.hpp>` and call `Bunbunmaru::Initialize(argv[0])` from
-the game's SD directory before loading assets.
+Include `<bunbunmaru.hpp>` and initialize the updater from the game's SD
+directory before loading assets. Pass the screen batch type your game uses
+for menu drawing. For example, a Prismriver port can use the following code.
 
-To use the game's own lettering, pass a `Bunbunmaru::MenuRenderer` as the
-second argument to `Initialize`. Set `updateLabel` for the Options entry and
-`version` for the title screen. `DrawLabel` and `DrawVersion` use the built-in
-artwork for any callback you leave unset.
+```cpp
+auto menu = Bunbunmaru::MenuRenderer::ForScreen<ScreenBatch>();
+if (!Bunbunmaru::Initialize(argv[0], menu))
+    return false;
+```
+
+For other renderers, set the `image` and `fill` callbacks directly. Draw
+images during the callback or copy their texture coordinates before returning.
+Set `updateLabel` and `version` to draw the Options entry and title screen
+version with the game's lettering. Each defaults to the built-in artwork.
 
 Call `Bunbunmaru::Check()` when the player selects the update option.
 While `Bunbunmaru::Active()` returns true, route input to `Bunbunmaru::Input()`
 and call `Bunbunmaru::Draw()` on the lower screen.
 
 Exit the main loop when `Bunbunmaru::ExitRequested()` returns true.
-Call `Bunbunmaru::Shutdown()` before shutting down citro2d.
+Call `Bunbunmaru::Shutdown()` before shutting down citro3d.
 
 See how TH06 integrates the updater into its
 [main loop](https://github.com/ItsPoofy/th06-3ds/blob/main/src/platform/3ds/system/Runtime.cpp)

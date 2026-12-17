@@ -23,5 +23,5 @@ add_library(bunbunmaru STATIC updater.cpp network.cpp transaction.cpp roots.hpp 
 target_include_directories(bunbunmaru PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_include_directories(bunbunmaru PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_features(bunbunmaru PUBLIC cxx_std_20)
-target_link_libraries(bunbunmaru PRIVATE mbedtls citro2d citro3d z ctru)
+target_link_libraries(bunbunmaru PRIVATE mbedtls citro3d z ctru)
 target_include_directories(bunbunmaru PRIVATE "$ENV{DEVKITPRO}/portlibs/3ds/include")
