@@ -23,6 +23,7 @@ extern "C" int64_t mbedtls_ms_time()
 
 namespace Bunbunmaru
 {
+const char *transferError;
 namespace
 {
 u32 *buffer;
@@ -30,6 +31,38 @@ bool sockets, randomService;
 mbedtls_x509_crt roots;
 mbedtls_ctr_drbg_context randomState;
 mbedtls_ssl_config config;
+
+bool WaitForWifi()
+{
+    // Older CIA service lists may lack ac:u. Allow SOC to try directly.
+    if (R_FAILED(acInit()))
+        return true;
+    constexpr int pollMs = 250;
+    constexpr int timeoutMs = 20000;
+    bool ready = false;
+    for (int elapsed = 0; !cancelled; elapsed += pollMs)
+    {
+        u32 status = 0;
+        if (R_FAILED(ACU_GetStatus(&status)))
+        {
+            transferError = "Cannot query Wi-Fi status";
+            break;
+        }
+        if (status == 3)
+        {
+            ready = true;
+            break;
+        }
+        if (elapsed >= timeoutMs)
+        {
+            transferError = "Wi-Fi connection timed out";
+            break;
+        }
+        svcSleepThread(pollMs * 1000000LL);
+    }
+    acExit();
+    return ready;
+}
 
 int Entropy(void *, unsigned char *out, size_t bytes)
 {
@@ -45,6 +78,7 @@ bool Ready(int fd, int events)
         if (status)
             return status > 0 && (p.revents & events);
     }
+    transferError = "Network request timed out";
     return false;
 }
 
@@ -79,7 +113,10 @@ struct Connection
     {
         auto *server = gethostbyname(host.c_str());
         if (!server || !server->h_addr || server->h_length != 4)
+        {
+            transferError = "Cannot resolve GitHub address";
             return false;
+        }
         sockaddr_in address{};
         address.sin_family = AF_INET;
         address.sin_port = htons(443);
@@ -90,11 +127,21 @@ struct Connection
         if (connect(fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) < 0 &&
             (errno != EINPROGRESS || !Ready(fd, POLLOUT)))
             return false;
+        int error = 0;
+        socklen_t length = sizeof(error);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) < 0 || error)
+            return false;
         mbedtls_ssl_init(&ssl);
         if (mbedtls_ssl_setup(&ssl, &config) || mbedtls_ssl_set_hostname(&ssl, host.c_str()))
             return false;
         mbedtls_ssl_set_bio(&ssl, &fd, Send, Receive, nullptr);
-        return mbedtls_ssl_handshake(&ssl) == 0 && mbedtls_ssl_get_verify_result(&ssl) == 0;
+        if (mbedtls_ssl_handshake(&ssl) || mbedtls_ssl_get_verify_result(&ssl))
+        {
+            if (!transferError)
+                transferError = "GitHub TLS handshake failed";
+            return false;
+        }
+        return true;
     }
 };
 
@@ -116,6 +163,8 @@ string Header(const string &headers, const char *name)
 
 int Request(string url, string *manifest, const string &path, unsigned size, unsigned offset)
 {
+    if (!WaitForWifi())
+        return 0;
     for (unsigned redirect = 0; redirect < 5; ++redirect)
     {
         const auto slash = url.find('/', 8);
@@ -158,7 +207,10 @@ int Request(string url, string *manifest, const string &path, unsigned size, uns
             continue;
         }
         if (status != 200 && status != 206)
+        {
+            transferError = status == 404 ? "Update file not found" : "GitHub request failed";
             return status;
+        }
         if (status == 200)
             offset = 0;
         else if (!offset || !Header(headers, "Content-Range:").starts_with("bytes " + std::to_string(offset) + "-"))
@@ -174,7 +226,10 @@ int Request(string url, string *manifest, const string &path, unsigned size, uns
         {
             out.reset(fopen(path.c_str(), offset ? "ab" : "wb"));
             if (!out)
+            {
+                transferError = "Cannot open SD download";
                 return 0;
+            }
             downloaded += offset;
         }
         u8 block[8192];
@@ -188,13 +243,21 @@ int Request(string url, string *manifest, const string &path, unsigned size, uns
             else
             {
                 if (fwrite(block, 1, n, out.get()) != unsigned(n))
+                {
+                    transferError = "SD card write failed";
                     return 0;
+                }
                 downloaded += n;
             }
             remaining -= n;
         }
-        if (remaining || (out && fclose(out.release()) != 0))
+        if (remaining)
             return 0;
+        if (out && fclose(out.release()) != 0)
+        {
+            transferError = "SD card flush failed";
+            return 0;
+        }
         return 200;
     }
     return 0;
@@ -203,17 +266,26 @@ int Request(string url, string *manifest, const string &path, unsigned size, uns
 
 bool Connect()
 {
+    transferError = nullptr;
     mbedtls_x509_crt_init(&roots);
     mbedtls_ctr_drbg_init(&randomState);
     mbedtls_ssl_config_init(&config);
     buffer = static_cast<u32 *>(memalign(4096, 0x100000));
     sockets = buffer && R_SUCCEEDED(socInit(buffer, 0x100000));
     randomService = sockets && R_SUCCEEDED(psInit());
-    if (!randomService || mbedtls_ctr_drbg_seed(&randomState, Entropy, nullptr, nullptr, 0) ||
+    if (!randomService)
+    {
+        transferError = "Network service unavailable";
+        return false;
+    }
+    if (mbedtls_ctr_drbg_seed(&randomState, Entropy, nullptr, nullptr, 0) ||
         mbedtls_x509_crt_parse(&roots, reinterpret_cast<const u8 *>(anchors), sizeof(anchors)) ||
         mbedtls_ssl_config_defaults(&config, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM,
                                     MBEDTLS_SSL_PRESET_DEFAULT))
+    {
+        transferError = "TLS initialization failed";
         return false;
+    }
     mbedtls_ssl_conf_authmode(&config, MBEDTLS_SSL_VERIFY_REQUIRED);
     mbedtls_ssl_conf_ca_chain(&config, &roots, nullptr);
     mbedtls_ssl_conf_rng(&config, mbedtls_ctr_drbg_random, &randomState);

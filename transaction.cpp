@@ -5,6 +5,10 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <cerrno>
+#ifdef __3DS__
+#include <3ds.h>
+#endif
 
 namespace Bunbunmaru
 {
@@ -15,10 +19,25 @@ constexpr char pending[] = ".bunbunmaru/plan";
 constexpr char titlePath[] = ".bunbunmaru/title.cia";
 using Stream = std::unique_ptr<FILE, decltype(&fclose)>;
 
-bool Exists(const string &path)
+enum class Presence { Missing, Present, Error };
+
+Presence Inspect(const string &path, struct stat &info)
+{
+    if (stat(path.c_str(), &info))
+        return errno == ENOENT ? Presence::Missing : Presence::Error;
+    return S_ISREG(info.st_mode) ? Presence::Present : Presence::Error;
+}
+
+Presence Inspect(const string &path)
 {
     struct stat info{};
-    return stat(path.c_str(), &info) == 0;
+    return Inspect(path, info);
+}
+
+bool RemoveIfPresent(const string &path)
+{
+    const auto state = Inspect(path);
+    return state == Presence::Missing || (state == Presence::Present && !remove(path.c_str()));
 }
 
 bool Allowed(const string &path)
@@ -31,14 +50,21 @@ bool Allowed(const string &path)
     return false;
 }
 
-bool Matches(const string &path, const File &file)
+enum class Match { Different, Equal, Error };
+
+Match Matches(const string &path, const File &file)
 {
     struct stat info{};
-    if (stat(path.c_str(), &info) || info.st_size != file.size)
-        return false;
+    const auto state = Inspect(path, info);
+    if (state == Presence::Error)
+        return Match::Error;
+    if (state == Presence::Missing)
+        return Match::Different;
     Stream in(fopen(path.c_str(), "rb"), fclose);
     if (!in)
-        return false;
+        return Match::Error;
+    if (info.st_size != file.size)
+        return Match::Different;
     mbedtls_sha256_context hash;
     mbedtls_sha256_init(&hash);
     mbedtls_sha256_starts(&hash, 0);
@@ -51,7 +77,9 @@ bool Matches(const string &path, const File &file)
     char hex[65];
     for (int i = 0; i < 32; ++i)
         snprintf(hex + 2 * i, 3, "%02x", digest[i]);
-    return !cancelled && !ferror(in.get()) && file.digest == hex;
+    if (cancelled || ferror(in.get()))
+        return Match::Error;
+    return file.digest == hex ? Match::Equal : Match::Different;
 }
 
 int Version(const string &value)
@@ -74,9 +102,13 @@ string Cache(const File &file)
 bool Restore(const string &path, bool existed)
 {
     const string old = path + ".bun-old";
-    if (existed && !Exists(old))
-        return true;
-    if (Exists(path) && remove(path.c_str()))
+    if (existed)
+    {
+        const auto backup = Inspect(old);
+        if (backup != Presence::Present)
+            return backup == Presence::Missing;
+    }
+    if (!RemoveIfPresent(path))
         return false;
     return !existed || !rename(old.c_str(), path.c_str());
 }
@@ -104,7 +136,7 @@ bool Finish(bool rollback)
         else
         {
             string backup = path + ".bun-old";
-            if (Exists(backup) && remove(backup.c_str()))
+            if (!RemoveIfPresent(backup))
                 return false;
         }
     }
@@ -119,11 +151,13 @@ constexpr char committed[] = ".bunbunmaru/committed";
 
 bool Recover()
 {
-    if (Exists(journal) && !Finish(!Exists(committed)))
+    const auto plan = Inspect(journal);
+    const auto marker = Inspect(committed);
+    if (plan == Presence::Error || marker == Presence::Error)
         return false;
-    if (Exists(committed) && remove(committed))
+    if (plan == Presence::Present && !Finish(marker == Presence::Missing))
         return false;
-    return true;
+    return marker == Presence::Missing || !remove(committed);
 }
 
 const char *Plan(const string &manifest, Release &release)
@@ -168,7 +202,10 @@ const char *Plan(const string &manifest, Release &release)
             path = titlePath;
         }
         File file{path, digest, bytes};
-        if (!Matches(path, file))
+        const auto match = Matches(path, file);
+        if (match == Match::Error)
+            return "Cannot read installed file";
+        if (match == Match::Different)
         {
             if (release.bytes > 512 * 1024 * 1024 - bytes)
                 return invalid;
@@ -184,12 +221,40 @@ const char *Plan(const string &manifest, Release &release)
 const char *Install(const Release &release)
 {
 #ifdef _WIN32
-    mkdir(".bunbunmaru");
+    const int created = mkdir(".bunbunmaru");
 #else
-    mkdir(".bunbunmaru", 0755);
+    const int created = mkdir(".bunbunmaru", 0755);
 #endif
+    if (created && errno != EEXIST)
+        return "Cannot create update folder";
     if (!Recover())
         return "Recovery failed. Check SD card";
+#ifdef __3DS__
+    FS_ArchiveResource sd{};
+    if (R_FAILED(FSUSER_GetSdmcArchiveResource(&sd)) || !sd.clusterSize)
+        return "Cannot check SD free space";
+    // Reserve clusters for the journal and commit marker. Existing staged
+    // data can be resumed or overwritten without allocating it twice.
+    uint64_t clusters = 2;
+    for (const File &file : release.files)
+    {
+        struct stat info{};
+        const auto state = Inspect(Cache(file), info);
+        if (state == Presence::Error)
+            return "Cannot read update cache";
+        const auto count = [&](uint64_t bytes) {
+            return (bytes + sd.clusterSize - 1) / sd.clusterSize;
+        };
+        const auto needed = count(file.size);
+        const auto staged = state == Presence::Present ? count(info.st_size) : 0;
+        if (needed > staged)
+            clusters += needed - staged;
+        if (file.path == titlePath)
+            clusters += needed;
+    }
+    if (clusters > sd.freeClusters)
+        return "Not enough free SD space";
+#endif
     const string base = string("https://github.com/") + game->repository +
                         "/releases/download/v" + release.version + "/";
     for (const File &file : release.files)
@@ -197,13 +262,22 @@ const char *Install(const Release &release)
         string cache = Cache(file);
         const string name = file.path == executable ? executable :
                             file.path == titlePath ? string(game->id) + ".cia" : file.digest + ".bin";
-        if (Matches(cache, file))
+        const auto cached = Matches(cache, file);
+        if (cached == Match::Error)
+            return "Cannot read update cache";
+        if (cached == Match::Equal)
+        {
             downloaded += file.size;
-        else if (cancelled || !Download(base + name, file, cache))
+            continue;
+        }
+        if (cancelled || !Download(base + name, file, cache))
             return "Download interrupted. Retry";
         if (cancelled)
             return "Cancelled";
-        if (!Matches(cache, file))
+        const auto verified = Matches(cache, file);
+        if (verified == Match::Error)
+            return "Cannot read downloaded file";
+        if (verified == Match::Different)
         {
             if (!cancelled)
                 remove(cache.c_str());
@@ -223,8 +297,9 @@ const char *Install(const Release &release)
             title = true;
             continue;
         }
-        if (Exists(file.path + ".bun-old") ||
-            fprintf(out.get(), "%d %s\n", int(Exists(file.path)), file.path.c_str()) < 0)
+        const auto original = Inspect(file.path);
+        if (original == Presence::Error || Inspect(file.path + ".bun-old") != Presence::Missing ||
+            fprintf(out.get(), "%d %s\n", int(original == Presence::Present), file.path.c_str()) < 0)
             return "Check SD card and retry";
     }
     if (fclose(out.release()) || rename(pending, journal))
@@ -236,7 +311,9 @@ const char *Install(const Release &release)
         if (path == titlePath)
             continue;
         const string backup = path + ".bun-old";
-        if ((Exists(path) && rename(path.c_str(), backup.c_str())) ||
+        const auto original = Inspect(path);
+        if (original == Presence::Error ||
+            (original == Presence::Present && rename(path.c_str(), backup.c_str())) ||
             rename(Cache(file).c_str(), path.c_str()))
         {
             ok = false;

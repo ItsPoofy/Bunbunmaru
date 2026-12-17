@@ -54,6 +54,8 @@ void Run(void *)
         else
             error = Install(release);
     }
+    if (error && transferError)
+        error = transferError;
     Disconnect();
     if (error)
         Notify(cancelled ? "Cancelled" : error);

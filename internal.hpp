@@ -26,6 +26,7 @@ extern string executable;
 const char *Plan(const string &manifest, Release &release);
 const char *Install(const Release &release);
 bool Recover();
+extern const char *transferError;
 bool Connect();
 void Disconnect();
 int Fetch(const string &url, string &body);
