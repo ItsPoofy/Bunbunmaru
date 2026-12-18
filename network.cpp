@@ -124,13 +124,24 @@ struct Connection
         fd = socket(AF_INET, SOCK_STREAM, 0);
         if (fd < 0 || fcntl(fd, F_SETFL, O_NONBLOCK) < 0)
             return false;
-        if (connect(fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) < 0 &&
-            (errno != EINPROGRESS || !Ready(fd, POLLOUT)))
-            return false;
+        if (connect(fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) < 0)
+        {
+            // SOC can report a pending nonblocking connection as EAGAIN.
+            if (errno != EINPROGRESS && errno != EWOULDBLOCK && errno != EAGAIN)
+            {
+                transferError = "Cannot open GitHub connection";
+                return false;
+            }
+            if (!Ready(fd, POLLOUT))
+                return false;
+        }
         int error = 0;
         socklen_t length = sizeof(error);
         if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) < 0 || error)
+        {
+            transferError = "GitHub connection failed";
             return false;
+        }
         mbedtls_ssl_init(&ssl);
         if (mbedtls_ssl_setup(&ssl, &config) || mbedtls_ssl_set_hostname(&ssl, host.c_str()))
             return false;
