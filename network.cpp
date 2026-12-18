@@ -69,47 +69,115 @@ int Entropy(void *, unsigned char *out, size_t bytes)
     return R_SUCCEEDED(PS_GenerateRandomBytes(out, bytes)) ? 0 : -1;
 }
 
-bool Ready(int fd, int events)
+// The updater runs one worker. Its message must survive Disconnect().
+char networkMessage[64];
+
+bool NetworkError(const char *stage, int code)
+{
+    snprintf(networkMessage, sizeof(networkMessage), "GitHub %s (%d)", stage, code);
+    transferError = networkMessage;
+    return false;
+}
+
+bool Ready(int fd, int events, u64 deadline)
 {
     pollfd p{fd, events, 0};
-    for (int i = 0; i < 150 && !cancelled; ++i)
+    while (!cancelled && svcGetSystemTick() < deadline)
     {
         const int status = poll(&p, 1, 100);
-        if (status)
-            return status > 0 && (p.revents & events);
+        if (status < 0 && errno == EINTR)
+            continue;
+        if (status < 0)
+            return NetworkError("poll", errno);
+        if (status > 0)
+        {
+            if (p.revents & events)
+                return true;
+            return NetworkError("socket events", p.revents);
+        }
     }
     transferError = "Network request timed out";
     return false;
 }
 
+u64 Deadline()
+{
+    return svcGetSystemTick() + 15ULL * SYSCLOCK_ARM11;
+}
+
+bool Temporary(int code)
+{
+    return code == EAGAIN || code == EWOULDBLOCK || code == EINTR;
+}
+
 int Send(void *ctx, const unsigned char *data, size_t size)
 {
-    int fd = *static_cast<int *>(ctx);
-    if (!Ready(fd, POLLOUT))
-        return -1;
-    return send(fd, data, size, 0);
+    const int fd = *static_cast<int *>(ctx);
+    const u64 deadline = Deadline();
+    while (Ready(fd, POLLOUT, deadline))
+    {
+        const int result = send(fd, data, size, 0);
+        if (result > 0)
+            return result;
+        if (!result || !Temporary(errno))
+        {
+            NetworkError("send", result ? errno : 0);
+            break;
+        }
+    }
+    return -1;
 }
 
 int Receive(void *ctx, unsigned char *data, size_t size)
 {
-    int fd = *static_cast<int *>(ctx);
-    if (!Ready(fd, POLLIN))
-        return -1;
-    return recv(fd, data, size, 0);
+    const int fd = *static_cast<int *>(ctx);
+    const u64 deadline = Deadline();
+    while (Ready(fd, POLLIN, deadline))
+    {
+        const int result = recv(fd, data, size, 0);
+        if (result >= 0)
+            return result;
+        if (!Temporary(errno))
+        {
+            NetworkError("receive", errno);
+            break;
+        }
+    }
+    return -1;
 }
 
 struct Connection
 {
     int fd = -1;
     mbedtls_ssl_context ssl{};
-    ~Connection()
+    void Close()
     {
         mbedtls_ssl_free(&ssl);
         if (fd >= 0)
             closesocket(fd);
+        fd = -1;
+    }
+
+    ~Connection()
+    {
+        Close();
     }
 
     bool Open(const string &host)
+    {
+        for (int attempt = 0; attempt < 2 && !cancelled; ++attempt)
+        {
+            transferError = nullptr;
+            if (TryOpen(host, attempt))
+                return true;
+            Close();
+            if (!attempt && !cancelled)
+                svcSleepThread(250000000LL);
+        }
+        return false;
+    }
+
+    bool TryOpen(const string &host, int attempt)
     {
         auto *server = gethostbyname(host.c_str());
         if (!server || !server->h_addr || server->h_length != 4)
@@ -120,38 +188,42 @@ struct Connection
         sockaddr_in address{};
         address.sin_family = AF_INET;
         address.sin_port = htons(443);
-        memcpy(&address.sin_addr, server->h_addr, 4);
+        const auto *ip = server->h_addr_list[attempt];
+        memcpy(&address.sin_addr, ip ? ip : server->h_addr, 4);
         fd = socket(AF_INET, SOCK_STREAM, 0);
         if (fd < 0 || fcntl(fd, F_SETFL, O_NONBLOCK) < 0)
-            return false;
-        if (connect(fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) < 0)
+            return NetworkError("socket", errno);
+        // SOC can still report a pending connect after a writable poll.
+        // Repeat connect until it succeeds or confirms an existing connection.
+        const u64 deadline = Deadline();
+        while (connect(fd, reinterpret_cast<sockaddr *>(&address), sizeof(address)) < 0)
         {
-            // SOC can report a pending nonblocking connection as EAGAIN.
-            if (errno != EINPROGRESS && errno != EWOULDBLOCK && errno != EAGAIN)
-            {
-                transferError = "Cannot open GitHub connection";
-                return false;
-            }
-            if (!Ready(fd, POLLOUT))
+            const int code = errno;
+            if (code == EISCONN)
+                break;
+            if (code != EINPROGRESS && code != EALREADY && !Temporary(code))
+                return NetworkError("connect", code);
+            if (!Ready(fd, POLLOUT, deadline))
                 return false;
         }
-        int error = 0;
-        socklen_t length = sizeof(error);
-        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) < 0 || error)
-        {
-            transferError = "GitHub connection failed";
-            return false;
-        }
+
         mbedtls_ssl_init(&ssl);
-        if (mbedtls_ssl_setup(&ssl, &config) || mbedtls_ssl_set_hostname(&ssl, host.c_str()))
-            return false;
+        int result = mbedtls_ssl_setup(&ssl, &config);
+        if (!result)
+            result = mbedtls_ssl_set_hostname(&ssl, host.c_str());
+        if (result)
+            return NetworkError("TLS setup", result);
         mbedtls_ssl_set_bio(&ssl, &fd, Send, Receive, nullptr);
-        if (mbedtls_ssl_handshake(&ssl) || mbedtls_ssl_get_verify_result(&ssl))
+        result = mbedtls_ssl_handshake(&ssl);
+        if (result)
         {
             if (!transferError)
-                transferError = "GitHub TLS handshake failed";
+                NetworkError("TLS", result);
             return false;
         }
+        const auto flags = mbedtls_ssl_get_verify_result(&ssl);
+        if (flags)
+            return NetworkError("certificate", flags);
         return true;
     }
 };
@@ -183,8 +255,12 @@ int Request(string url, string *manifest, const string &path, unsigned size, uns
             url.find_first_of("\r\n ") != string::npos)
             return 0;
         const string host = url.substr(8, slash - 8);
-        if (host != "github.com" && !host.ends_with(".githubusercontent.com"))
+        if (host != "github.com" && host != "release-assets.githubusercontent.com" &&
+            host != "objects.githubusercontent.com")
+        {
+            transferError = "Unsupported GitHub redirect";
             return 0;
+        }
         Connection connection;
         if (!connection.Open(host))
             return 0;
@@ -219,7 +295,7 @@ int Request(string url, string *manifest, const string &path, unsigned size, uns
         }
         if (status != 200 && status != 206)
         {
-            transferError = status == 404 ? "Update file not found" : "GitHub request failed";
+            NetworkError("HTTP", status);
             return status;
         }
         if (status == 200)
