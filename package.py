@@ -13,7 +13,7 @@ def package(config, build, assets, output):
     if not re.fullmatch(r"[a-z0-9]+", game) or not re.fullmatch(r"\d{1,3}\.\d{1,3}\.\d{1,3}", version):
         raise ValueError("Invalid port or release number")
     stamp = f"{game.upper()}-3DS assets {config['format']}"
-    if (assets / "asset-version.txt").read_text().strip() != stamp:
+    if config["assets"] and (assets / "asset-version.txt").read_text().strip() != stamp:
         raise ValueError("Asset format does not match the release")
     binary = build / (game + ".3dsx")
     with binary.open("rb") as stream:
