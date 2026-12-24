@@ -99,9 +99,17 @@ string Cache(const File &file)
     return ".bunbunmaru/" + key + "-" + file.digest + ".part";
 }
 
-bool Restore(const string &path, bool existed)
+// A standalone executable in /3ds is selectable in the Homebrew Launcher
+// even if power is lost before the new executable reaches its normal path.
+string Backup(const string &path, bool launchable)
 {
-    const string old = path + ".bun-old";
+    if (launchable)
+        return string("../") + game->id + "-recovery.3dsx";
+    return path + ".bun-old";
+}
+
+bool Restore(const string &path, const string &old, bool existed)
+{
     if (existed)
     {
         const auto backup = Inspect(old);
@@ -123,19 +131,20 @@ bool Finish(bool rollback)
     {
         string line(row);
         if (!line.ends_with('\n') || line.size() < 4 || line[1] != ' ' ||
-            (line[0] != '0' && line[0] != '1'))
+            (line[0] != '0' && line[0] != '1' && line[0] != '2'))
             return false;
         string path = line.substr(2, line.size() - 3);
-        if (!Allowed(path))
+        const bool launchable = line[0] == '2';
+        if (!Allowed(path) || (launchable && path != executable))
             return false;
+        const string backup = Backup(path, launchable);
         if (rollback)
         {
-            if (!Restore(path, line[0] == '1'))
+            if (!Restore(path, backup, line[0] != '0'))
                 return false;
         }
         else
         {
-            string backup = path + ".bun-old";
             if (!RemoveIfPresent(backup))
                 return false;
         }
@@ -144,6 +153,15 @@ bool Finish(bool rollback)
         return false;
     in.reset();
     return remove(journal) == 0;
+}
+
+constexpr char installedCia[] = ".bunbunmaru/installed-cia";
+
+bool InstalledCiaMatches(const string &digest)
+{
+    Stream in(fopen(installedCia, "rb"), fclose);
+    char saved[65]{};
+    return in && fread(saved, 1, sizeof(saved), in.get()) == digest.size() && digest == saved;
 }
 
 constexpr char committed[] = ".bunbunmaru/committed";
@@ -197,7 +215,7 @@ const char *Plan(const string &manifest, Release &release)
         seen.push_back(path);
         if (cia && path == binary)
         {
-            if (release.version == game->version)
+            if (release.version == game->version && InstalledCiaMatches(digest))
                 continue;
             path = titlePath;
         }
@@ -298,8 +316,10 @@ const char *Install(const Release &release)
             continue;
         }
         const auto original = Inspect(file.path);
-        if (original == Presence::Error || Inspect(file.path + ".bun-old") != Presence::Missing ||
-            fprintf(out.get(), "%d %s\n", int(original == Presence::Present), file.path.c_str()) < 0)
+        const bool launchable = file.path == executable && original == Presence::Present;
+        const int kind = launchable ? 2 : int(original == Presence::Present);
+        if (original == Presence::Error || Inspect(Backup(file.path, launchable)) != Presence::Missing ||
+            fprintf(out.get(), "%d %s\n", kind, file.path.c_str()) < 0)
             return "Check SD card and retry";
     }
     if (fclose(out.release()) || rename(pending, journal))
@@ -310,8 +330,8 @@ const char *Install(const Release &release)
         const auto &path = file.path;
         if (path == titlePath)
             continue;
-        const string backup = path + ".bun-old";
         const auto original = Inspect(path);
+        const string backup = Backup(path, path == executable && original == Presence::Present);
         if (original == Presence::Error ||
             (original == Presence::Present && rename(path.c_str(), backup.c_str())) ||
             rename(Cache(file).c_str(), path.c_str()))
@@ -324,9 +344,15 @@ const char *Install(const Release &release)
     {
         const auto &file = *std::find_if(release.files.begin(), release.files.end(),
             [](const File &f) { return f.path == titlePath; });
-        ok = InstallTitle(Cache(file).c_str());
+        ok = RemoveIfPresent(installedCia) && InstallTitle(Cache(file).c_str());
         if (ok)
+        {
             remove(Cache(file).c_str());
+            // A missing or incomplete receipt only causes another offer.
+            Stream receipt(fopen(installedCia, "wb"), fclose);
+            if (receipt)
+                fwrite(file.digest.data(), 1, file.digest.size(), receipt.get());
+        }
     }
     if (ok)
     {

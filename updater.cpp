@@ -18,7 +18,7 @@ std::atomic<unsigned> downloaded;
 
 namespace
 {
-enum class State { Closed, Checking, Offer, Installing, Message, Complete };
+enum class State { Closed, Checking, Offer, Installing, Message, Complete, RestartFailed };
 std::atomic<State> state{State::Closed};
 Thread worker;
 Release release;
@@ -288,11 +288,16 @@ void Input()
         {
             if (cia)
                 aptSetChainloaderToSelf();
-            else if (accept)
-                Relaunch();
+            else if (accept && !Relaunch())
+            {
+                state = State::RestartFailed;
+                return;
+            }
             exiting = true;
         }
     }
+    else if (current == State::RestartFailed)
+        exiting = accept || back;
     else if (back || (current == State::Message && accept))
         state = State::Closed;
     else if (current == State::Offer && accept)
@@ -342,7 +347,9 @@ void Draw()
                  release.bytes / 1048576.0);
         Line(summary, 100, .61f, white);
         if (current == State::Offer)
-            action = "A   Update          B   Cancel";
+            action = cia && release.version == game->version
+                ? "A   Reinstall          B   Cancel"
+                : "A   Update          B   Cancel";
         else
         {
             const float fraction = std::min(1.f, float(downloaded.load()) / release.bytes);
@@ -355,6 +362,12 @@ void Draw()
     {
         Line("Update installed", 105, .58f, white);
         action = cia ? "A   Restart" : "A   Restart          B   Exit";
+    }
+    else if (current == State::RestartFailed)
+    {
+        Line("Update installed. Restart failed.", 101, .55f, white);
+        Line("Reopen the game from the launcher.", 128, .50f, white);
+        action = "A   Exit";
     }
     else if (current == State::Checking)
     {
