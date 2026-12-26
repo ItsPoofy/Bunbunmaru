@@ -7,6 +7,11 @@
 
 namespace Bunbunmaru
 {
+#ifdef __3DS__
+// Fetch a release file at startup, before the menu updater is initialized.
+const char *FetchResource(const char *filename, const char *destination, unsigned size, const char *sha256,
+                          bool (*progress)(unsigned, unsigned));
+#endif
 struct Game
 {
     const char *id;

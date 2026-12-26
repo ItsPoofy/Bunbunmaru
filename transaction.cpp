@@ -167,6 +167,67 @@ bool InstalledCiaMatches(const string &digest)
 constexpr char committed[] = ".bunbunmaru/committed";
 }
 
+#ifdef __3DS__
+namespace
+{
+struct ResourceRequest
+{
+    File file;
+    string url;
+    const char *error = nullptr;
+
+    static void Run(void *context)
+    {
+        auto &request = *static_cast<ResourceRequest *>(context);
+        const File &file = request.file;
+        if (Matches(file.path, file) == Match::Equal)
+            return;
+        const string partial = file.path + ".part";
+        if (Matches(partial, file) != Match::Equal)
+        {
+            if (cancelled)
+                return;
+            const bool ok = Connect();
+            const bool complete = ok && Download(request.url, file, partial);
+            Disconnect();
+            if (!complete)
+            {
+                request.error = transferError ? transferError : "Download interrupted";
+                return;
+            }
+            if (Matches(partial, file) != Match::Equal)
+            {
+                if (!cancelled)
+                    remove(partial.c_str());
+                request.error = "Resource verification failed";
+                return;
+            }
+        }
+        if (!RemoveIfPresent(file.path) || rename(partial.c_str(), file.path.c_str()))
+            request.error = "Cannot save converter resources";
+    }
+};
+}
+
+const char *FetchResource(const char *filename, const char *destination, unsigned size, const char *sha256,
+                          bool (*progress)(unsigned, unsigned))
+{
+    ResourceRequest request{{destination, sha256, size},
+        string("https://github.com/") + game->repository + "/releases/download/v" + game->version + "/" + filename};
+    cancelled = false;
+    downloaded = 0;
+    transferError = nullptr;
+    Thread thread = threadCreate(ResourceRequest::Run, &request, 128 * 1024, 0x31, -2, false);
+    if (!thread)
+        return "Cannot start download";
+    while (threadJoin(thread, 50000000LL) != 0)
+        if (!cancelled && !progress(downloaded.load(), size))
+            cancelled = true;
+    threadFree(thread);
+    return cancelled ? "Cancelled" : request.error;
+}
+#endif
+
 bool Recover()
 {
     const auto plan = Inspect(journal);

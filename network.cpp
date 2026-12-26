@@ -114,7 +114,7 @@ int Send(void *ctx, const unsigned char *data, size_t size)
 {
     const int fd = *static_cast<int *>(ctx);
     const u64 deadline = Deadline();
-    while (Ready(fd, POLLOUT, deadline))
+    while (!cancelled)
     {
         const int result = send(fd, data, size, 0);
         if (result > 0)
@@ -124,6 +124,8 @@ int Send(void *ctx, const unsigned char *data, size_t size)
             NetworkError("send", result ? errno : 0);
             break;
         }
+        if (!Ready(fd, POLLOUT, deadline))
+            break;
     }
     return -1;
 }
@@ -132,7 +134,7 @@ int Receive(void *ctx, unsigned char *data, size_t size)
 {
     const int fd = *static_cast<int *>(ctx);
     const u64 deadline = Deadline();
-    while (Ready(fd, POLLIN, deadline))
+    while (!cancelled)
     {
         const int result = recv(fd, data, size, 0);
         if (result >= 0)
@@ -142,6 +144,8 @@ int Receive(void *ctx, unsigned char *data, size_t size)
             NetworkError("receive", errno);
             break;
         }
+        if (!Ready(fd, POLLIN, deadline))
+            break;
     }
     return -1;
 }
@@ -193,6 +197,10 @@ struct Connection
         fd = socket(AF_INET, SOCK_STREAM, 0);
         if (fd < 0 || fcntl(fd, F_SETFL, O_NONBLOCK) < 0)
             return NetworkError("socket", errno);
+        // Leave room below the SOC service's 64 KiB socket limit.
+        const int window = 48 * 1024;
+        setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &window, sizeof(window));
+        setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &window, sizeof(window));
         // SOC can still report a pending connect after a writable poll.
         // Repeat connect until it succeeds or confirms an existing connection.
         const u64 deadline = Deadline();
@@ -308,6 +316,8 @@ int Request(string url, string *manifest, const string &path, unsigned size, uns
         unsigned remaining = strtoul(length.c_str(), nullptr, 10);
         if (!remaining || (manifest ? remaining > 65536 : remaining != size - offset))
             return 0;
+        // Keep the buffer alive through fclose, including an interrupted transfer.
+        std::unique_ptr<char[]> sdBuffer;
         std::unique_ptr<FILE, decltype(&fclose)> out(nullptr, fclose);
         if (!manifest)
         {
@@ -317,6 +327,10 @@ int Request(string url, string *manifest, const string &path, unsigned size, uns
                 transferError = "Cannot open SD download";
                 return 0;
             }
+            constexpr unsigned writeSize = 256 * 1024;
+            sdBuffer.reset(new (std::nothrow) char[writeSize]);
+            if (sdBuffer)
+                setvbuf(out.get(), sdBuffer.get(), _IOFBF, writeSize);
             downloaded += offset;
         }
         u8 block[8192];
@@ -389,6 +403,8 @@ void Disconnect()
     if (sockets)
         socExit();
     free(buffer);
+    buffer = nullptr;
+    sockets = randomService = false;
 }
 
 int Fetch(const string &url, string &body)
